@@ -1,1 +1,10 @@
+#profile-title: 🐇𝗞𝗿𝗼𝗹𝗲𝗸𝗩𝗣𝗡𝗥𝗲𝗯𝗼𝗿𝗻🐰
+#profile-update-interval: 1
+#support-url: https://t.me/Kr0l3k
+#profile-web-page-url: https://t.me/KrolekVPNReborn 
+#announce:🐇𝗞𝗿𝗼𝗹𝗲𝗸𝗩𝗣𝗡𝗥𝗲𝗯𝗼𝗿𝗻 — чиᴄᴛый ᴠᴘɴ бᴇᴣ ᴄᴋᴩыᴛых ʏᴄᴧᴏʙий ❄️
+#subscription-userinfo: upload=0; download=0; total=0; expire=2383718400
+#type: LTE
+#type: VPN
 
+vless://f364e387-38fb-45fc-aac7-1ed32658ede3@179.43.138.146:443?encryption=none&security=reality&sni=chat.deepseek.com&fp=firefox&pbk=NHkASezjpfX7xOQ1hBJzrziILeW8Tbi7Y49072LPunw&sid=d897d06cd65ef494&type=grpc&mode=gun&authority=&serviceName=s6c67504ac5acd8919e0c#%5BKrolekVPNReborn%5D%20Switzerland%20%F0%9F%87%A8%F0%9F%87%AD
