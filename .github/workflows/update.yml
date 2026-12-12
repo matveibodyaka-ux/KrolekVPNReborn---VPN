@@ -14,13 +14,20 @@ concurrency:
 jobs:
   build:
     runs-on: ubuntu-latest
-    timeout-minutes: 6
+    timeout-minutes: 8
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-      - run: pip install requests
+      - run: pip install requests pysocks
+      - name: install xray
+        run: |
+          curl -sL -o /tmp/xray.zip https://github.com/XTLS/Xray-core/releases/latest/download/Xray-linux-64.zip
+          mkdir -p /tmp/xraybin && unzip -q /tmp/xray.zip xray -d /tmp/xraybin
+          chmod +x /tmp/xraybin/xray
+          echo "/tmp/xraybin" >> "$GITHUB_PATH"
+          /tmp/xraybin/xray version | head -1
       - run: python parse.py
       - name: publish
         run: |
