@@ -9,6 +9,12 @@ MAX_CHECK = 2000    # сколько конфигов максимум пров�
 XRAY_CANDIDATES = 300  # сколько случайных TCP-живых конфигов отдавать на проверку через xray за запуск
 XRAY_BUDGET = 90       # секунд на реальную проверку каждой группы
 XRAY_THREADS = 50
+# Источники, где конфиги делятся по подписи в названии:
+# с этой подписью -> белый список, остальные -> чёрный
+SPLIT_SOURCES = {
+    "https://sub.vlessfo.ru/vlessforu/working_configs.txt": "LTE/5G Все операторы",
+}
+SPECIAL_MAX = 100      # сколько новых конфигов из SPLIT_SOURCES проверять за запуск на группу
 POOL_FILE = "pool.txt"  # накопленные рабочие конфиги (хранится в ветке sub)
 POOL_MAX = 40          # сколько рабочих хранить в пуле на группу
 POOL_TARGET = {"B": 24, "W": 30}  # если рабочих в пуле не меньше, новые не ищем
@@ -62,18 +68,61 @@ def parse_link(link):
     return None
 
 
+def get_text(url):
+    # Декодируем как UTF-8 сами: requests по умолчанию читает text/* без charset
+    # как latin-1, и кириллица в названиях конфигов превращается в мусор.
+    t = requests.get(url, timeout=(5, 8)).content.decode("utf-8", errors="replace").strip()
+    if "vless://" not in t:
+        try:
+            t = base64.b64decode(t + "=" * (-len(t) % 4)).decode()
+        except Exception:
+            pass
+    return t
+
+
 def fetch(url):
     try:
-        t = requests.get(url, timeout=(5, 8)).text.strip()
-        if "vless://" not in t:
-            try:
-                t = base64.b64decode(t + "=" * (-len(t) % 4)).decode()
-            except Exception:
-                pass
-        return PATTERN.findall(t)
+        return PATTERN.findall(get_text(url))
     except Exception:
         FAILED_SOURCES.append(url)
         return []
+
+
+def norm(text):
+    """Для сравнения подписей: без регистра, пробелов и разницы е/ё."""
+    return re.sub(r"\s+", "", text.lower().replace("ё", "е"))
+
+
+def split_links(text, marker):
+    """Делит конфиги из текста на (с подписью marker, остальные).
+    Подпись ищется в названии конфига (после #) или в ближайшей строке-заголовке выше."""
+    m = norm(marker)
+    marked, other = [], []
+    header = ""
+    for line in text.splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        if "vless://" not in line:
+            header = line
+            continue
+        for part in line.split("vless://")[1:]:
+            base, _, frag = part.partition("#")
+            base = base.strip().split()[0] if base.strip() else ""
+            if not base:
+                continue
+            link = "vless://" + base
+            label = unquote(frag)
+            (marked if (m in norm(label) or m in norm(header)) else other).append(link)
+    return marked, other
+
+
+def fetch_split(url, marker):
+    try:
+        return split_links(get_text(url), marker)
+    except Exception as e:
+        print("split source failed:", url, type(e).__name__)
+        return [], []
 
 
 def fetch_all(urls, budget=FETCH_BUDGET):
@@ -97,7 +146,7 @@ def read_items(path):
 
 
 def is_fetchable(item):
-    if not item.startswith("http"):
+    if not item.startswith("http") or item in SPLIT_SOURCES:
         return False
     return urlparse(item).hostname not in SKIP_HOSTS
 
@@ -145,6 +194,9 @@ def flag(cc):
     return "".join(chr(0x1F1E6 + ord(c) - 65) for c in cc.upper())
 
 
+COUNTRY_FIX = {"ФРГ": "Германия"}
+
+
 def geo(ips):
     """ip -> (страна, флаг). Один batch-запрос к ip-api.com (до 100 IP)."""
     ips = list({i for i in ips if i})
@@ -158,7 +210,7 @@ def geo(ips):
         ).json()
         for x in r:
             if x.get("status") == "success":
-                info[x["query"]] = (x["country"], flag(x["countryCode"]))
+                info[x["query"]] = (COUNTRY_FIX.get(x["country"], x["country"]), flag(x["countryCode"]))
     except Exception as e:
         print("geo fail", e)
     return info
@@ -416,7 +468,30 @@ for g in pool:
             pool[g][k] = [fails + 1, link]
 print("still working from pool:", {g: len(v) for g, v in delays.items()})
 
-# 2. Если рабочих мало, ищем новые в источниках
+# 2. Ищем новые конфиги
+batches = {"B": [], "W": []}
+
+# 2а. Источники с делением по подписи: проверяем новые конфиги при каждом запуске
+split = {"B": [], "W": []}
+for url, marker in SPLIT_SOURCES.items():
+    marked, other = fetch_split(url, marker)
+    print(f"split source: {len(marked)} with '{marker}' -> white, {len(other)} other -> black")
+    split["W"] += marked
+    split["B"] += other
+special_keys = set()
+for g in ("B", "W"):
+    uniq = {}
+    for l in split[g]:
+        k = key_of(l)
+        if k:
+            uniq[k] = l
+            special_keys.add(k)
+    fresh = [l for k, l in uniq.items() if k not in pool[g]]
+    random.shuffle(fresh)
+    batches[g] += tcp_alive(fresh[:SPECIAL_MAX * 3], 10**6)[:SPECIAL_MAX]
+print("special candidates to test:", {g: len(v) for g, v in batches.items()})
+
+# 2б. Обычные источники: только если рабочих в пуле мало
 need = [g for g in ("B", "W") if len(delays[g]) < POOL_TARGET[g]]
 if need:
     all_urls = {i for p in ("sources_black.txt", "sources_white.txt")
@@ -429,17 +504,24 @@ if need:
     }
     print("candidates:", {g: len(v) for g, v in cands.items()})
     for g in need:
-        fresh = [l.split("#")[0] for l in cands[g] if key_of(l) not in pool[g]]
+        fresh = [l.split("#")[0] for l in cands[g]
+                 if key_of(l) not in pool[g] and key_of(l) not in special_keys]
         alive = tcp_alive(fresh, 10**6)
         print(f"[{g}] tcp alive: {len(alive)} of {len(fresh)} new")
         random.shuffle(alive)
-        found = check_many(alive[:XRAY_CANDIDATES])
-        for link, d in found.items():
-            k = key_of(link)
-            pool[g][k] = [0, link]
-            delays[g][k] = d
+        batches[g] += alive[:XRAY_CANDIDATES]
 else:
-    print("pool is full enough, skipping source search")
+    print("pool is full enough, skipping generic source search")
+
+# 2в. Реальная проверка всего набранного
+for g in ("B", "W"):
+    if not batches[g]:
+        continue
+    found = check_many(batches[g])
+    for link, d in found.items():
+        k = key_of(link)
+        pool[g][k] = [0, link]
+        delays[g][k] = d
 
 # 3. Обрезаем пул: лучшие рабочие + немного «на проверке»
 for g in pool:
