@@ -17,7 +17,7 @@ TAG_WHITE = "Белый список🏳️"
 TG_NAME = "🐇Только для Telegram!"
 
 # Хосты, которые не открываются с серверов GitHub (только тратят время)
-SKIP_HOSTS = ("p.kfwl.lol", "hub.mos.ru")
+SKIP_HOSTS = ("p.kfwl.lol",)
 
 HEADER = """#profile-title: 🐇𝗞𝗿𝗼𝗹𝗲𝗸𝗩𝗣𝗡𝗥𝗲𝗯𝗼𝗿𝗻🐰
 #profile-update-interval: 1
