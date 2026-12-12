@@ -1,4 +1,6 @@
 https://088ea81a-3547-85e0-4af6-dfcb3c6674aa.372372.xyz/api/v1/client/subscribe?token=d3065c795c0ea07c325756a2515708d9
+https://sub.vlessfo.ru/vlessforu/working_configs.txt
+https://hub.mos.ru/rkp/sub-roskompozor/raw/main/bl
 https://10-vpn.tech/device/4918101a4f48893f27b02e7b594fa20d
 https://123jjck.github.io/mihomo-configurator
 https://234.qzz.io/fsllistyaml
