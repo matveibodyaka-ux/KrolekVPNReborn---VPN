@@ -1,9 +1,11 @@
-import re, time, base64, socket, requests
+import re, time, base64, socket, random, requests
 from concurrent.futures import ThreadPoolExecutor, as_completed, TimeoutError as FTimeout
 from urllib.parse import urlparse, parse_qs, quote
 
 N_BLACK, N_WHITE = 8, 10
-FETCH_BUDGET = 150  # секунд на скачивание всех источников
+FETCH_BUDGET = 100  # секунд на скачивание всех источников
+CHECK_BUDGET = 40   # секунд на проверку конфигов каждой группы
+MAX_CHECK = 1000    # сколько конфигов максимум проверять в каждой группе
 PREFIX = "[KrolekVPNReborn]"
 TAG_BLACK = "Черный список🏴"
 TAG_WHITE = "Белый список🏳️"
@@ -106,7 +108,7 @@ def latency(link):
     u = urlparse(link)
     t = time.time()
     try:
-        socket.create_connection((u.hostname, u.port), timeout=3).close()
+        socket.create_connection((u.hostname, u.port), timeout=2.5).close()
         return time.time() - t
     except Exception:
         return None
@@ -151,10 +153,23 @@ def geo(ips):
     return info
 
 
-def top(links, n):
-    with ThreadPoolExecutor(100) as ex:
-        res = list(ex.map(latency, links))
-    ok = sorted((r, l) for r, l in zip(res, links) if r is not None)
+def top(links, n, budget=CHECK_BUDGET):
+    """Проверяет не больше MAX_CHECK случайных конфигов и не дольше budget секунд."""
+    links = list(links)
+    random.shuffle(links)
+    links = links[:MAX_CHECK]
+    ex = ThreadPoolExecutor(200)
+    futs = {ex.submit(latency, l): l for l in links}
+    ok = []
+    try:
+        for f in as_completed(futs, timeout=budget):
+            r = f.result()
+            if r is not None:
+                ok.append((r, futs[f]))
+    except FTimeout:
+        print(f"check budget exceeded: {len(ok)} alive so far")
+    ex.shutdown(wait=False, cancel_futures=True)
+    ok.sort()
     return [l for _, l in ok[:n]]
 
 
