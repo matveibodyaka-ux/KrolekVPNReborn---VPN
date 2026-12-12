@@ -25,10 +25,11 @@ jobs:
       - name: publish
         run: |
           mkdir /tmp/out && cp sub.txt /tmp/out/
+          if [ -f tg.txt ]; then cp tg.txt /tmp/out/; fi
           cd /tmp/out
           git init -b sub
           git config user.name "bot"
           git config user.email "bot@users.noreply.github.com"
-          git add sub.txt
+          git add .
           git commit -m "update $(date -u +%F_%H:%M)"
           git push -f "https://x-access-token:${{ secrets.GITHUB_TOKEN }}@github.com/${{ github.repository }}.git" sub
