@@ -6,8 +6,9 @@ N_BLACK, N_WHITE = 8, 10
 FETCH_BUDGET = 100  # секунд на скачивание всех источников
 CHECK_BUDGET = 40   # секунд на проверку конфигов каждой группы
 MAX_CHECK = 1000    # сколько конфигов максимум проверять по TCP в каждой группе
-XRAY_CANDIDATES = 100  # сколько лучших по TCP отдать на реальную проверку через xray
-XRAY_BUDGET = 60       # секунд на реальную проверку каждой группы
+XRAY_CANDIDATES = 240  # сколько случайных TCP-живых конфигов отдать на проверку через xray
+XRAY_BUDGET = 80       # секунд на реальную проверку каждой группы
+XRAY_THREADS = 40
 TEST_URL = os.environ.get("TEST_URL", "http://cp.cloudflare.com/generate_204")
 XRAY = shutil.which("xray")
 PREFIX = "[KrolekVPNReborn]"
@@ -42,6 +43,7 @@ WL_DOMAINS = (
     "2gis.ru", "tbank.ru",
 )
 PATTERN = re.compile(r'vless://[^\s"\'<>]+')
+FAILED_SOURCES = []
 
 
 def parse_link(link):
@@ -65,8 +67,8 @@ def fetch(url):
             except Exception:
                 pass
         return PATTERN.findall(t)
-    except Exception as e:
-        print("fail", url[:80], type(e).__name__)
+    except Exception:
+        FAILED_SOURCES.append(url)
         return []
 
 
@@ -81,6 +83,7 @@ def fetch_all(urls, budget=FETCH_BUDGET):
     except FTimeout:
         print(f"fetch budget exceeded: {len(res)} of {len(futs)} done")
     ex.shutdown(wait=False, cancel_futures=True)
+    print(f"sources: {len(res) - len(FAILED_SOURCES)} ok, {len(FAILED_SOURCES)} failed")
     return res
 
 
@@ -244,11 +247,22 @@ def build_xray(link, port):
     }
 
 
+REASONS = {}
+SAMPLE_ERRORS = []
+
+
+def _reason(key, detail=None):
+    REASONS[key] = REASONS.get(key, 0) + 1
+    if detail and len(SAMPLE_ERRORS) < 6:
+        SAMPLE_ERRORS.append(f"{key}: {detail}"[:200])
+
+
 def real_test(link):
     """Поднимает xray с этим конфигом и делает запрос через него. Возвращает задержку или None."""
     port = next(_ports)
     cfg = build_xray(link, port)
     if cfg is None:
+        _reason("unsupported")
         return None
     path = f"/tmp/xr_{port}.json"
     with open(path, "w") as f:
@@ -256,19 +270,25 @@ def real_test(link):
     p = subprocess.Popen([XRAY, "run", "-c", path],
                          stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     try:
-        for _ in range(30):  # ждём запуска порта до 3 сек
+        for _ in range(50):  # ждём запуска порта до 5 сек
             try:
                 socket.create_connection(("127.0.0.1", port), timeout=0.2).close()
                 break
             except Exception:
                 time.sleep(0.1)
         else:
+            _reason("xray_start_failed")
             return None
         proxy = f"socks5h://127.0.0.1:{port}"
         t = time.time()
         r = requests.get(TEST_URL, proxies={"http": proxy, "https": proxy}, timeout=8)
-        return time.time() - t if r.status_code in (200, 204) else None
-    except Exception:
+        if r.status_code in (200, 204):
+            _reason("ok")
+            return time.time() - t
+        _reason(f"bad_status_{r.status_code}")
+        return None
+    except Exception as e:
+        _reason("request_" + type(e).__name__, str(e).replace("\n", " "))
         return None
     finally:
         p.kill()
@@ -282,8 +302,33 @@ def real_test(link):
             pass
 
 
+def selftest():
+    """Проверка самой связки xray + requests + сеть раннера (без чужих серверов)."""
+    port = next(_ports)
+    cfg = {"log": {"loglevel": "none"},
+           "inbounds": [{"listen": "127.0.0.1", "port": port, "protocol": "socks",
+                         "settings": {"udp": False}}],
+           "outbounds": [{"protocol": "freedom"}]}
+    path = f"/tmp/xr_self_{port}.json"
+    with open(path, "w") as f:
+        json.dump(cfg, f)
+    p = subprocess.Popen([XRAY, "run", "-c", path],
+                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    try:
+        time.sleep(1.5)
+        proxy = f"socks5h://127.0.0.1:{port}"
+        r = requests.get(TEST_URL, proxies={"http": proxy, "https": proxy}, timeout=8)
+        print("selftest:", "OK" if r.status_code in (200, 204) else f"FAIL status {r.status_code}")
+    except Exception as e:
+        print("selftest: FAIL", type(e).__name__, str(e)[:150])
+    finally:
+        p.kill()
+
+
 def real_check(links, n, budget=XRAY_BUDGET):
-    ex = ThreadPoolExecutor(20)
+    REASONS.clear()
+    SAMPLE_ERRORS.clear()
+    ex = ThreadPoolExecutor(XRAY_THREADS)
     futs = {ex.submit(real_test, l): l for l in links}
     ok = []
     try:
@@ -296,15 +341,20 @@ def real_check(links, n, budget=XRAY_BUDGET):
     ex.shutdown(wait=False, cancel_futures=True)
     ok.sort()
     print(f"xray: {len(ok)} working of {len(links)} tested")
+    print("reasons:", dict(sorted(REASONS.items(), key=lambda x: -x[1])))
+    for e in SAMPLE_ERRORS:
+        print("  sample", e)
     return [l for _, l in ok[:n]]
 
 
 def top(links, n):
-    alive = tcp_alive(links, XRAY_CANDIDATES if XRAY else n)
     if not XRAY:
         print("xray not found: using TCP check only")
-        return alive[:n]
-    return real_check(alive, n)
+        return tcp_alive(links, n)
+    alive = tcp_alive(links, 10**6)
+    print(f"tcp alive: {len(alive)}")
+    random.shuffle(alive)
+    return real_check(alive[:XRAY_CANDIDATES], n)
 
 
 def rename(links, tag):
@@ -329,6 +379,9 @@ fetched = fetch_all(all_urls)
 black_all = [l for l in load("sources_black.txt", fetched) if not is_wl(l)]
 white_all = [l for l in load("sources_white.txt", fetched) if is_wl(l)]
 print(len(black_all), "black candidates,", len(white_all), "white candidates")
+
+if XRAY:
+    selftest()
 
 black = top(black_all, N_BLACK)
 white = top(white_all, N_WHITE)
