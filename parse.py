@@ -5,10 +5,14 @@ from urllib.parse import urlparse, parse_qs, quote, unquote
 N_BLACK, N_WHITE = 8, 10
 FETCH_BUDGET = 100  # секунд на скачивание всех источников
 CHECK_BUDGET = 40   # секунд на проверку конфигов каждой группы
-MAX_CHECK = 1000    # сколько конфигов максимум проверять по TCP в каждой группе
-XRAY_CANDIDATES = 240  # сколько случайных TCP-живых конфигов отдать на проверку через xray
-XRAY_BUDGET = 80       # секунд на реальную проверку каждой группы
-XRAY_THREADS = 40
+MAX_CHECK = 2000    # сколько конфигов максимум проверять по TCP в каждой группе
+XRAY_CANDIDATES = 300  # сколько случайных TCP-живых конфигов отдавать на проверку через xray за запуск
+XRAY_BUDGET = 90       # секунд на реальную проверку каждой группы
+XRAY_THREADS = 50
+POOL_FILE = "pool.txt"  # накопленные рабочие конфиги (хранится в ветке sub)
+POOL_MAX = 40          # сколько рабочих хранить в пуле на группу
+POOL_TARGET = {"B": 24, "W": 30}  # если рабочих в пуле не меньше, новые не ищем
+MAX_FAILS = 3          # сколько проверок подряд конфиг может провалить до удаления из пула
 TEST_URL = os.environ.get("TEST_URL", "http://cp.cloudflare.com/generate_204")
 XRAY = shutil.which("xray")
 PREFIX = "[KrolekVPNReborn]"
@@ -325,36 +329,56 @@ def selftest():
         p.kill()
 
 
-def real_check(links, n, budget=XRAY_BUDGET):
+def check_many(links, budget=XRAY_BUDGET):
+    """Реально проверяет конфиги через xray. Возвращает {ссылка: задержка} для рабочих."""
     REASONS.clear()
     SAMPLE_ERRORS.clear()
+    if not links:
+        return {}
     ex = ThreadPoolExecutor(XRAY_THREADS)
     futs = {ex.submit(real_test, l): l for l in links}
-    ok = []
+    ok = {}
     try:
         for f in as_completed(futs, timeout=budget):
             r = f.result()
             if r is not None:
-                ok.append((r, futs[f]))
+                ok[futs[f]] = r
     except FTimeout:
         print(f"xray budget exceeded: {len(ok)} working so far")
     ex.shutdown(wait=False, cancel_futures=True)
-    ok.sort()
     print(f"xray: {len(ok)} working of {len(links)} tested")
     print("reasons:", dict(sorted(REASONS.items(), key=lambda x: -x[1])))
     for e in SAMPLE_ERRORS:
         print("  sample", e)
-    return [l for _, l in ok[:n]]
+    return ok
 
 
-def top(links, n):
-    if not XRAY:
-        print("xray not found: using TCP check only")
-        return tcp_alive(links, n)
-    alive = tcp_alive(links, 10**6)
-    print(f"tcp alive: {len(alive)}")
-    random.shuffle(alive)
-    return real_check(alive[:XRAY_CANDIDATES], n)
+# ---------- Пул накопленных рабочих конфигов ----------
+
+def key_of(link):
+    u = parse_link(link)
+    return f"{u.username}@{u.hostname}:{u.port}" if u else None
+
+
+def load_pool():
+    """pool = {"B": {key: [fails, link]}, "W": {...}}"""
+    pool = {"B": {}, "W": {}}
+    if not os.path.exists(POOL_FILE):
+        return pool
+    for line in open(POOL_FILE, encoding="utf-8"):
+        parts = line.rstrip("\n").split("\t")
+        if len(parts) == 3 and parts[0] in pool and parts[1].isdigit():
+            k = key_of(parts[2])
+            if k:
+                pool[parts[0]][k] = [int(parts[1]), parts[2]]
+    return pool
+
+
+def save_pool(pool):
+    with open(POOL_FILE, "w", encoding="utf-8") as f:
+        for g in pool:
+            for fails, link in pool[g].values():
+                f.write(f"{g}\t{fails}\t{link}\n")
 
 
 def rename(links, tag):
@@ -370,34 +394,78 @@ def rename(links, tag):
     return out
 
 
-# Каждый источник скачивается один раз, даже если он есть в обоих файлах
-all_urls = {i for p in ("sources_black.txt", "sources_white.txt")
-            for i in read_items(p) if is_fetchable(i)}
-print(len(all_urls), "sources to fetch")
-fetched = fetch_all(all_urls)
+if not XRAY:
+    raise SystemExit("xray not found")
+selftest()
 
-black_all = [l for l in load("sources_black.txt", fetched) if not is_wl(l)]
-white_all = [l for l in load("sources_white.txt", fetched) if is_wl(l)]
-print(len(black_all), "black candidates,", len(white_all), "white candidates")
+pool = load_pool()
+delays = {"B": {}, "W": {}}  # key -> задержка (только те, кто прошёл проверку в этом запуске)
+print("pool at start:", {g: len(v) for g, v in pool.items()})
 
-if XRAY:
-    selftest()
+# 1. Перепроверяем всё, что накопили раньше
+old_links = [v[1] for g in pool for v in pool[g].values()]
+res = check_many(old_links)
+for g in pool:
+    for k, (fails, link) in list(pool[g].items()):
+        if link in res:
+            pool[g][k] = [0, link]
+            delays[g][k] = res[link]
+        elif fails + 1 >= MAX_FAILS:
+            del pool[g][k]
+        else:
+            pool[g][k] = [fails + 1, link]
+print("still working from pool:", {g: len(v) for g, v in delays.items()})
 
-black = top(black_all, N_BLACK)
-white = top(white_all, N_WHITE)
+# 2. Если рабочих мало, ищем новые в источниках
+need = [g for g in ("B", "W") if len(delays[g]) < POOL_TARGET[g]]
+if need:
+    all_urls = {i for p in ("sources_black.txt", "sources_white.txt")
+                for i in read_items(p) if is_fetchable(i)}
+    print(len(all_urls), "sources to fetch")
+    fetched = fetch_all(all_urls)
+    cands = {
+        "B": [l for l in load("sources_black.txt", fetched) if not is_wl(l)],
+        "W": [l for l in load("sources_white.txt", fetched) if is_wl(l)],
+    }
+    print("candidates:", {g: len(v) for g, v in cands.items()})
+    for g in need:
+        fresh = [l.split("#")[0] for l in cands[g] if key_of(l) not in pool[g]]
+        alive = tcp_alive(fresh, 10**6)
+        print(f"[{g}] tcp alive: {len(alive)} of {len(fresh)} new")
+        random.shuffle(alive)
+        found = check_many(alive[:XRAY_CANDIDATES])
+        for link, d in found.items():
+            k = key_of(link)
+            pool[g][k] = [0, link]
+            delays[g][k] = d
+else:
+    print("pool is full enough, skipping source search")
+
+# 3. Обрезаем пул: лучшие рабочие + немного «на проверке»
+for g in pool:
+    best = sorted(delays[g], key=delays[g].get)[:POOL_MAX]
+    failing = [k for k in pool[g] if k not in delays[g]][:10]
+    pool[g] = {k: pool[g][k] for k in best + failing}
+save_pool(pool)
+
+# 4. Собираем подписку из лучших рабочих
+def best_links(g, n):
+    keys = sorted(delays[g], key=delays[g].get)[:n]
+    return [pool[g][k][1] for k in keys]
+
+black = best_links("B", N_BLACK)
+white = best_links("W", N_WHITE)
 result = rename(black, TAG_BLACK) + rename(white, TAG_WHITE)
 
 if not result:
-    raise SystemExit("no configs found, keeping previous subscription")
+    print("no working configs this run: keeping previous subscription files")
+else:
+    with open("sub.txt", "w", encoding="utf-8") as f:
+        f.write(HEADER + "\n".join(result) + "\n")
+    if black:
+        tg_link = f"{black[0].split('#')[0]}#{quote(TG_NAME)}"
+        with open("tg.txt", "w", encoding="utf-8") as f:
+            f.write(TG_HEADER + tg_link + "\n")
 
-# Основная подписка
-with open("sub.txt", "w", encoding="utf-8") as f:
-    f.write(HEADER + "\n".join(result) + "\n")
-
-# Подписка «Только для Telegram»: один самый быстрый конфиг чёрного списка
-if black:
-    tg_link = f"{black[0].split('#')[0]}#{quote(TG_NAME)}"
-    with open("tg.txt", "w", encoding="utf-8") as f:
-        f.write(TG_HEADER + tg_link + "\n")
-
-print(len(black), "black,", len(white), "white")
+print(len(black), "black,", len(white), "white in subscription;",
+      "pool:", {g: len(v) for g, v in pool.items()})
