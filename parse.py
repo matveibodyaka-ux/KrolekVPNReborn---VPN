@@ -1,11 +1,15 @@
-import re, time, base64, socket, random, requests
+import re, os, json, time, base64, socket, random, shutil, subprocess, itertools, requests
 from concurrent.futures import ThreadPoolExecutor, as_completed, TimeoutError as FTimeout
-from urllib.parse import urlparse, parse_qs, quote
+from urllib.parse import urlparse, parse_qs, quote, unquote
 
 N_BLACK, N_WHITE = 8, 10
 FETCH_BUDGET = 100  # секунд на скачивание всех источников
 CHECK_BUDGET = 40   # секунд на проверку конфигов каждой группы
-MAX_CHECK = 1000    # сколько конфигов максимум проверять в каждой группе
+MAX_CHECK = 1000    # сколько конфигов максимум проверять по TCP в каждой группе
+XRAY_CANDIDATES = 100  # сколько лучших по TCP отдать на реальную проверку через xray
+XRAY_BUDGET = 60       # секунд на реальную проверку каждой группы
+TEST_URL = os.environ.get("TEST_URL", "http://cp.cloudflare.com/generate_204")
+XRAY = shutil.which("xray")
 PREFIX = "[KrolekVPNReborn]"
 TAG_BLACK = "Черный список🏴"
 TAG_WHITE = "Белый список🏳️"
@@ -153,8 +157,8 @@ def geo(ips):
     return info
 
 
-def top(links, n, budget=CHECK_BUDGET):
-    """Проверяет не больше MAX_CHECK случайных конфигов и не дольше budget секунд."""
+def tcp_alive(links, keep, budget=CHECK_BUDGET):
+    """Грубый отбор: TCP-подключение к серверу. Берём не больше MAX_CHECK случайных."""
     links = list(links)
     random.shuffle(links)
     links = links[:MAX_CHECK]
@@ -170,7 +174,137 @@ def top(links, n, budget=CHECK_BUDGET):
         print(f"check budget exceeded: {len(ok)} alive so far")
     ex.shutdown(wait=False, cancel_futures=True)
     ok.sort()
+    return [l for _, l in ok[:keep]]
+
+
+# ---------- Реальная проверка через xray ----------
+
+_ports = itertools.count(20000)
+
+
+def build_xray(link, port):
+    """Собирает конфиг xray из vless-ссылки. None, если транспорт не поддерживается."""
+    u = parse_link(link)
+    if u is None:
+        return None
+    q = {k: v[0] for k, v in parse_qs(u.query).items()}
+    net = q.get("type", "tcp")
+    sec = q.get("security", "none")
+    if net not in ("tcp", "ws", "grpc", "httpupgrade") or sec not in ("none", "tls", "reality"):
+        return None
+    if net == "tcp" and q.get("headerType", "none") != "none":
+        return None
+
+    user = {"id": unquote(u.username), "encryption": q.get("encryption", "none")}
+    if q.get("flow"):
+        user["flow"] = q["flow"]
+
+    host = q.get("host") or q.get("sni") or u.hostname
+    stream = {"network": net, "security": sec}
+
+    if sec == "tls":
+        tls = {
+            "serverName": q.get("sni") or host,
+            "fingerprint": q.get("fp") or "chrome",
+            "allowInsecure": q.get("allowInsecure") == "1" or q.get("insecure") == "1",
+        }
+        if q.get("alpn"):
+            tls["alpn"] = unquote(q["alpn"]).split(",")
+        stream["tlsSettings"] = tls
+    elif sec == "reality":
+        if not q.get("pbk"):
+            return None
+        stream["realitySettings"] = {
+            "serverName": q.get("sni") or host,
+            "fingerprint": q.get("fp") or "chrome",
+            "publicKey": q["pbk"],
+            "shortId": q.get("sid", ""),
+            "spiderX": unquote(q.get("spx", "")),
+        }
+
+    if net == "ws":
+        stream["wsSettings"] = {"path": unquote(q.get("path", "/")) or "/",
+                                "headers": {"Host": host}}
+    elif net == "grpc":
+        stream["grpcSettings"] = {"serviceName": unquote(q.get("serviceName", "")),
+                                  "multiMode": q.get("mode") == "multi"}
+    elif net == "httpupgrade":
+        stream["httpupgradeSettings"] = {"path": unquote(q.get("path", "/")) or "/",
+                                         "host": host}
+
+    return {
+        "log": {"loglevel": "none"},
+        "inbounds": [{"listen": "127.0.0.1", "port": port, "protocol": "socks",
+                      "settings": {"udp": False}}],
+        "outbounds": [{
+            "protocol": "vless",
+            "settings": {"vnext": [{"address": u.hostname, "port": u.port, "users": [user]}]},
+            "streamSettings": stream,
+        }],
+    }
+
+
+def real_test(link):
+    """Поднимает xray с этим конфигом и делает запрос через него. Возвращает задержку или None."""
+    port = next(_ports)
+    cfg = build_xray(link, port)
+    if cfg is None:
+        return None
+    path = f"/tmp/xr_{port}.json"
+    with open(path, "w") as f:
+        json.dump(cfg, f)
+    p = subprocess.Popen([XRAY, "run", "-c", path],
+                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    try:
+        for _ in range(30):  # ждём запуска порта до 3 сек
+            try:
+                socket.create_connection(("127.0.0.1", port), timeout=0.2).close()
+                break
+            except Exception:
+                time.sleep(0.1)
+        else:
+            return None
+        proxy = f"socks5h://127.0.0.1:{port}"
+        t = time.time()
+        r = requests.get(TEST_URL, proxies={"http": proxy, "https": proxy}, timeout=8)
+        return time.time() - t if r.status_code in (200, 204) else None
+    except Exception:
+        return None
+    finally:
+        p.kill()
+        try:
+            p.wait(timeout=2)
+        except Exception:
+            pass
+        try:
+            os.remove(path)
+        except OSError:
+            pass
+
+
+def real_check(links, n, budget=XRAY_BUDGET):
+    ex = ThreadPoolExecutor(20)
+    futs = {ex.submit(real_test, l): l for l in links}
+    ok = []
+    try:
+        for f in as_completed(futs, timeout=budget):
+            r = f.result()
+            if r is not None:
+                ok.append((r, futs[f]))
+    except FTimeout:
+        print(f"xray budget exceeded: {len(ok)} working so far")
+    ex.shutdown(wait=False, cancel_futures=True)
+    ok.sort()
+    print(f"xray: {len(ok)} working of {len(links)} tested")
     return [l for _, l in ok[:n]]
+
+
+def top(links, n):
+    alive = tcp_alive(links, XRAY_CANDIDATES if XRAY else n)
+    if not XRAY:
+        print("xray not found: using TCP check only")
+        return alive[:n]
+    return real_check(alive, n)
 
 
 def rename(links, tag):
