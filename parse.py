@@ -1,12 +1,16 @@
 import re, time, base64, socket, requests
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, as_completed, TimeoutError as FTimeout
 from urllib.parse import urlparse, parse_qs, quote
 
 N_BLACK, N_WHITE = 8, 10
+FETCH_BUDGET = 150  # секунд на скачивание всех источников
 PREFIX = "[KrolekVPNReborn]"
 TAG_BLACK = "Черный список🏴"
 TAG_WHITE = "Белый список🏳️"
 TG_NAME = "🐇Только для Telegram!"
+
+# Хосты, которые не открываются с серверов GitHub (только тратят время)
+SKIP_HOSTS = ("p.kfwl.lol", "hub.mos.ru")
 
 HEADER = """#profile-title: 🐇𝗞𝗿𝗼𝗹𝗲𝗸𝗩𝗣𝗡𝗥𝗲𝗯𝗼𝗿𝗻🐰
 #profile-update-interval: 1
@@ -36,7 +40,7 @@ PATTERN = re.compile(r'vless://[^\s"\'<>]+')
 
 def fetch(url):
     try:
-        t = requests.get(url, timeout=15).text.strip()
+        t = requests.get(url, timeout=(5, 8)).text.strip()
         if "vless://" not in t:
             try:
                 t = base64.b64decode(t + "=" * (-len(t) % 4)).decode()
@@ -44,19 +48,41 @@ def fetch(url):
                 pass
         return PATTERN.findall(t)
     except Exception as e:
-        print("fail", url, e)
+        print("fail", url[:80], type(e).__name__)
         return []
 
 
-def load(path):
-    items = [l.strip() for l in open(path, encoding="utf-8")
-             if l.strip() and not l.startswith("#")]
+def fetch_all(urls, budget=FETCH_BUDGET):
+    """Скачивает все URL параллельно, но не дольше budget секунд."""
+    res = {}
+    ex = ThreadPoolExecutor(60)
+    futs = {ex.submit(fetch, u): u for u in urls}
+    try:
+        for f in as_completed(futs, timeout=budget):
+            res[futs[f]] = f.result()
+    except FTimeout:
+        print(f"fetch budget exceeded: {len(res)} of {len(futs)} done")
+    ex.shutdown(wait=False, cancel_futures=True)
+    return res
+
+
+def read_items(path):
+    return [l.strip() for l in open(path, encoding="utf-8")
+            if l.strip() and not l.startswith("#")]
+
+
+def is_fetchable(item):
+    if not item.startswith("http"):
+        return False
+    return urlparse(item).hostname not in SKIP_HOSTS
+
+
+def load(path, fetched):
+    items = read_items(path)
     direct = [i for i in items if i.startswith("vless://")]
-    urls = [i for i in items if i.startswith("http")]
-    with ThreadPoolExecutor(20) as ex:
-        fetched = [l for r in ex.map(fetch, urls) for l in r]
+    from_urls = [l for i in items if is_fetchable(i) for l in fetched.get(i, [])]
     out = {}
-    for l in direct + fetched:
+    for l in direct + from_urls:
         u = urlparse(l)
         try:
             port = u.port
@@ -136,8 +162,15 @@ def rename(links, tag):
     return out
 
 
-black_all = [l for l in load("sources_black.txt") if not is_wl(l)]
-white_all = [l for l in load("sources_white.txt") if is_wl(l)]
+# Каждый источник скачивается один раз, даже если он есть в обоих файлах
+all_urls = {i for p in ("sources_black.txt", "sources_white.txt")
+            for i in read_items(p) if is_fetchable(i)}
+print(len(all_urls), "sources to fetch")
+fetched = fetch_all(all_urls)
+
+black_all = [l for l in load("sources_black.txt", fetched) if not is_wl(l)]
+white_all = [l for l in load("sources_white.txt", fetched) if is_wl(l)]
+print(len(black_all), "black candidates,", len(white_all), "white candidates")
 
 black = top(black_all, N_BLACK)
 white = top(white_all, N_WHITE)
