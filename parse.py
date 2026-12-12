@@ -38,6 +38,18 @@ WL_DOMAINS = (
 PATTERN = re.compile(r'vless://[^\s"\'<>]+')
 
 
+def parse_link(link):
+    """Возвращает разобранную ссылку или None, если она битая
+    (например, vless://...@[emailprotected]:443 из HTML-страниц)."""
+    try:
+        u = urlparse(link)
+        if u.hostname and u.port and u.username:
+            return u
+    except ValueError:
+        pass
+    return None
+
+
 def fetch(url):
     try:
         t = requests.get(url, timeout=(5, 8)).text.strip()
@@ -83,13 +95,10 @@ def load(path, fetched):
     from_urls = [l for i in items if is_fetchable(i) for l in fetched.get(i, [])]
     out = {}
     for l in direct + from_urls:
-        u = urlparse(l)
-        try:
-            port = u.port
-        except ValueError:
+        u = parse_link(l)
+        if u is None:
             continue
-        if u.hostname and port and u.username:
-            out[f"{u.username}@{u.hostname}:{port}"] = l
+        out[f"{u.username}@{u.hostname}:{u.port}"] = l
     return list(out.values())
 
 
