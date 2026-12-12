@@ -14,7 +14,7 @@ concurrency:
 jobs:
   build:
     runs-on: ubuntu-latest
-    timeout-minutes: 8
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -28,11 +28,21 @@ jobs:
           chmod +x /tmp/xraybin/xray
           echo "/tmp/xraybin" >> "$GITHUB_PATH"
           /tmp/xraybin/xray version | head -1
+      - name: restore previous results
+        run: |
+          if git fetch --depth=1 origin sub; then
+            for f in sub.txt tg.txt pool.txt; do
+              git show "FETCH_HEAD:$f" > "$f" 2>/dev/null || rm -f "$f"
+            done
+          fi
+          ls -la sub.txt tg.txt pool.txt 2>/dev/null || echo "no previous results (first run)"
       - run: python parse.py
       - name: publish
         run: |
-          mkdir /tmp/out && cp sub.txt /tmp/out/
-          if [ -f tg.txt ]; then cp tg.txt /tmp/out/; fi
+          mkdir /tmp/out
+          for f in sub.txt tg.txt pool.txt; do
+            if [ -f "$f" ]; then cp "$f" /tmp/out/; fi
+          done
           cd /tmp/out
           git init -b sub
           git config user.name "bot"
